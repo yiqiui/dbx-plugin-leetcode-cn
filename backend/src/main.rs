@@ -13,6 +13,25 @@ use std::time::{Duration, Instant};
 const BASE: &str = "https://leetcode.cn";
 const GRAPHQL: &str = "https://leetcode.cn/graphql/";
 
+// 力扣官方扫码登录：前端 bundle 中的两条 GraphQL mutation。
+// createSignInQRCode 返回 scanId 与 JSON 字符串 data（含扫码链接 link）；
+// authSignInByScanWithPhone 轮询 WAITING / SUCCEED / EXPIRED / INVALID / FAILED，
+// 扫码成功时响应携带登录 Set-Cookie，由 request() 自动写入 session。
+const CREATE_QR_MUTATION: &str = r#"mutation createSignInQRCode {
+  authSignInCreateScanData {
+    scanId
+    ok
+    data
+  }
+}"#;
+
+const CHECK_QR_MUTATION: &str = r#"mutation checkQRCodeSignInStatus($scanId: ID!) {
+  authSignInByScanWithPhone(scanId: $scanId) {
+    error
+    status
+  }
+}"#;
+
 const LIST_QUERY: &str = r#"query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
   problemsetQuestionList(categorySlug: $categorySlug, limit: $limit, skip: $skip, filters: $filters) {
     total
@@ -235,6 +254,27 @@ fn local_agent() -> &'static ureq::Agent {
             .timeout(Duration::from_secs(5))
             .build()
     })
+}
+
+/// 把力扣返回的扫码链接渲染成离线可用的 SVG 二维码（不依赖外部图片或 CDN）。
+fn qr_svg(link: &str) -> Result<String, PluginError> {
+    use qrcode::Color;
+    let qr = qrcode::QrCode::new(link.as_bytes())
+        .map_err(|e| err(format!("二维码生成失败: {e}")))?;
+    let count = qr.width();
+    let quiet = 4;
+    let side = count + quiet * 2;
+    let mut path = String::new();
+    for y in 0..count {
+        for x in 0..count {
+            if qr[(x, y)] == Color::Dark {
+                path.push_str(&format!("M{} {}h1v1h-1z", x + quiet, y + quiet));
+            }
+        }
+    }
+    Ok(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {side} {side}\" shape-rendering=\"crispEdges\"><rect width=\"{side}\" height=\"{side}\" fill=\"#fff\"/><path fill=\"#000\" d=\"{path}\"/></svg>"
+    ))
 }
 
 fn truncate(s: &str) -> String {
@@ -673,6 +713,52 @@ impl LeetCodePlugin {
                 Ok(json!({ "ok": true, "username": username, "nickname": nickname }))
             }
             Err(_) => Err(err("Cookie 无效或已过期（未检测到登录态）。请在已登录的浏览器里重新复制 LEETCODE_SESSION / csrftoken。")),
+        }
+    }
+
+    /// 生成力扣官方扫码登录的二维码；原有登录方式全部保留，扫码只是新增一种。
+    fn qr_login_start(&self) -> Result<Value, PluginError> {
+        self.prime_csrf()?;
+        let data = self.graphql(CREATE_QR_MUTATION, json!({}))?;
+        let scan = data.get("authSignInCreateScanData").cloned().unwrap_or(Value::Null);
+        if scan.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(err("力扣未返回扫码登录二维码，请稍后重试或改用其他登录方式。"));
+        }
+        let scan_id = scan.get("scanId").and_then(Value::as_str).unwrap_or_default().to_string();
+        let raw = scan.get("data").and_then(Value::as_str).unwrap_or_default();
+        let payload: Value = serde_json::from_str(raw)
+            .map_err(|e| err(format!("解析力扣扫码信息失败: {e}")))?;
+        let link = payload.get("link").and_then(Value::as_str).unwrap_or_default().to_string();
+        if scan_id.is_empty() || link.is_empty() {
+            return Err(err("力扣返回的扫码信息不完整，请稍后重试。"));
+        }
+        let svg = qr_svg(&link)?;
+        Ok(json!({ "ok": true, "scanId": scan_id, "link": link, "svg": svg }))
+    }
+
+    /// 轮询力扣官方扫码登录状态。SUCCEED 时响应中的 Set-Cookie 已由 request() 写入 session。
+    fn qr_login_poll(&self, scan_id: &str) -> Result<Value, PluginError> {
+        if scan_id.trim().is_empty() {
+            return Err(err("缺少扫码登录的 scanId"));
+        }
+        let data = self.graphql(CHECK_QR_MUTATION, json!({ "scanId": scan_id }))?;
+        let result = data.get("authSignInByScanWithPhone").cloned().unwrap_or(Value::Null);
+        let status = result.get("status").and_then(Value::as_str).unwrap_or("FAILED").to_uppercase();
+        match status.as_str() {
+            "SUCCEED" => match self.current_username() {
+                Ok(username) => {
+                    let nickname = self.session.lock().map(|s| s.realname.clone()).unwrap_or_default();
+                    Ok(json!({ "ok": true, "status": "SUCCEED", "username": username, "nickname": nickname }))
+                }
+                Err(_) => Ok(json!({ "ok": true, "status": "WAITING" })),
+            },
+            "WAITING" => Ok(json!({ "ok": true, "status": "WAITING" })),
+            "EXPIRED" | "INVALID" | "FAILED" => Ok(json!({
+                "ok": true,
+                "status": "EXPIRED",
+                "message": "二维码已失效，请点击『刷新二维码』重新生成。"
+            })),
+            other => Ok(json!({ "ok": true, "status": other, "message": format!("扫码状态：{other}") })),
         }
     }
 
@@ -1467,6 +1553,8 @@ impl PluginHandler for LeetCodePlugin {
             "leetcode/send_code" => self.send_code(&get_str("target")),
             "leetcode/login_code" => self.login_code(&get_str("target"), &get_str("code")),
             "leetcode/login_cookie" => self.login_cookie(&get_str("session"), &get_str("csrf")),
+            "leetcode/qr_login_start" => self.qr_login_start(),
+            "leetcode/qr_login_poll" => self.qr_login_poll(&get_str("scanId")),
             "leetcode/read_browser_cookies" => read_browser_leetcode_cookies(),
             "leetcode/open_login_browser" => open_system_browser(&format!("{BASE}/accounts/login/?next=/")),
             // 站内无法复刻的板块（探险模式 / LeetBook / 学习计划 / 企业题库）走系统浏览器，

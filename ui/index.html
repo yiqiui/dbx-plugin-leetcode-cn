@@ -153,8 +153,18 @@
     <div id="login">
       <div class="card">
         <div class="brand" style="font-size:18px;font-weight:800;color:var(--brand)">LeetCode 登录</div>
-        <div class="muted" style="font-size:12px">点击下方按钮会弹出一个【专用登录窗口】，你在里面用手机号/验证码或账号密码登录力扣（极验滑块在真实浏览器里可正常通过）。登录成功后插件会自动取回登录态并进入题库，无需你手动粘贴 Cookie。</div>
-        <button type="button" id="oneClickLoginBtn" class="primary" style="width:100%">用浏览器登录并自动导入（推荐，免粘贴）</button>
+        <div class="muted" style="font-size:12px">扫码登录使用力扣官方二维码，打开力扣 App 扫一扫即可；也保留浏览器登录与手动粘贴 Cookie。</div>
+        <button type="button" id="qrLoginBtn" class="primary" style="width:100%">扫码登录（力扣 App，推荐）</button>
+        <div id="qrBox" class="hidden" style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px">
+          <div id="qrImage" style="width:200px;height:200px;background:#fff;border-radius:8px;padding:8px;display:grid;place-items:center"></div>
+          <div class="muted" style="font-size:12px;text-align:center">打开 <b style="color:var(--brand)">力扣 App</b><br/>使用「首页」右上方扫一扫登录</div>
+          <div id="qrMsg" class="muted" style="font-size:12px"></div>
+          <div style="display:flex;gap:8px;width:100%">
+            <button type="button" id="qrRefreshBtn" style="flex:1">刷新二维码</button>
+            <button type="button" id="qrCancelBtn" style="flex:1">取消</button>
+          </div>
+        </div>
+        <button type="button" id="oneClickLoginBtn" style="width:100%">用浏览器登录并自动导入（免粘贴）</button>
         <div class="muted" id="oneClickHint" style="font-size:12px;min-height:16px"></div>
         <div id="loginMsg" class="muted"></div>
         <details id="manualCookieBox" style="margin-top:10px">
@@ -996,6 +1006,73 @@ $1 $2
       }
 
       $("#oneClickLoginBtn").addEventListener("click", doOneClickLogin);
+
+      let qrPollTimer = null;
+      function stopQrPoll() { if (qrPollTimer) { clearTimeout(qrPollTimer); qrPollTimer = null; } }
+      function showQrBox(visible) {
+        $("#qrBox").classList.toggle("hidden", !visible);
+        $("#qrLoginBtn").disabled = visible;
+      }
+      async function startQrLogin() {
+        stopQrPoll();
+        $("#loginMsg").textContent = "";
+        $("#qrMsg").textContent = "正在获取力扣官方二维码…";
+        $("#qrImage").textContent = "";
+        showQrBox(true);
+        let qr;
+        try {
+          qr = await call("leetcode/qr_login_start", {}, 20000);
+        } catch (e) {
+          $("#qrMsg").textContent = "获取二维码失败：" + e.message;
+          showQrBox(false);
+          return;
+        }
+        if (!qr || !qr.svg || !qr.scanId) {
+          $("#qrMsg").textContent = "力扣未返回二维码，请重试。";
+          $("#qrLoginBtn").disabled = false;
+          return;
+        }
+        $("#qrImage").innerHTML = qr.svg;
+        $("#qrMsg").textContent = "等待扫码…（二维码约 5 分钟有效）";
+        const started = Date.now();
+        const scanId = qr.scanId;
+        const tick = async () => {
+          let r;
+          try {
+            r = await call("leetcode/qr_login_poll", { scanId }, 20000);
+          } catch (e) {
+            $("#qrMsg").textContent = "状态查询失败，重试中…";
+            if (Date.now() - started < 310000) { qrPollTimer = setTimeout(tick, 3000); }
+            else { $("#qrMsg").textContent = "扫码超时，请刷新二维码或改用其他登录方式。"; $("#qrLoginBtn").disabled = false; }
+            return;
+          }
+          if (r && r.status === "SUCCEED" && r.username) {
+            stopQrPoll();
+            $("#qrMsg").textContent = "";
+            showQrBox(false);
+            await afterLogin(r, "扫码登录");
+            return;
+          }
+          if (r && r.status === "EXPIRED") {
+            stopQrPoll();
+            $("#qrMsg").textContent = r.message || "二维码已失效，请点击『刷新二维码』。";
+            $("#qrLoginBtn").disabled = false;
+            return;
+          }
+          if (Date.now() - started > 310000) {
+            stopQrPoll();
+            $("#qrMsg").textContent = "扫码超时，请刷新二维码或改用其他登录方式。";
+            $("#qrLoginBtn").disabled = false;
+            return;
+          }
+          qrPollTimer = setTimeout(tick, 2500);
+        };
+        qrPollTimer = setTimeout(tick, 1500);
+      }
+
+      $("#qrLoginBtn").addEventListener("click", startQrLogin);
+      $("#qrRefreshBtn").addEventListener("click", startQrLogin);
+      $("#qrCancelBtn").addEventListener("click", () => { stopQrPoll(); showQrBox(false); $("#qrMsg").textContent = ""; });
       $("#logoutBtn").addEventListener("click", async () => { try { await call("leetcode/logout", {}); } catch {} location.reload(); });
       $("#refreshBtn").addEventListener("click", () => loadProblems(true));
       let searchTimer = null;

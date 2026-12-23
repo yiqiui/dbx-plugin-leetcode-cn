@@ -1,7 +1,7 @@
 {
   "name": "dbx-plugin-leetcode-cn",
   "private": true,
-  "version": "0.3.12",
+  "version": "0.3.13",
   "type": "module",
   "description": "Dev scripts for the LeetCode DBX plugin.",
   "scripts": {

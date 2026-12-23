@@ -112,6 +112,11 @@ try {
   } catch (error) {
     check("anonymous search reports a sign-in hint", /登录|login|sign/i.test(String(error.message)), error.message);
   }
+
+  const qr = await call("leetcode/qr_login_start", {});
+  check("qr_login_start returns an official scan link and SVG", qr.ok && /scan_id=/.test(qr.link || "") && /^<svg/.test(qr.svg || ""), JSON.stringify({ ok: qr.ok, link: qr.link, svgLen: qr.svg?.length }));
+  const qrStatus = await call("leetcode/qr_login_poll", { scanId: qr.scanId });
+  check("qr_login_poll reports WAITING before a scan", qrStatus.ok && qrStatus.status === "WAITING", JSON.stringify(qrStatus));
 } catch (error) {
   check("smoke run completed", false, error.message);
 } finally {

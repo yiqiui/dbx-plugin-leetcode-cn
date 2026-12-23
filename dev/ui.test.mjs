@@ -238,6 +238,23 @@ check("re-enabling sort re-reads the full set", called("leetcode/list_all") && l
 click("#resetBtn");
 await settle(250);
 
+// ---------- QR login uses leetcode's own scan link, keeping the old methods
+const originalRequest = window.dbxPlugin.request;
+let qrPolls = 0;
+window.dbxPlugin.request = (channel, payload) => {
+  const method = payload?.method;
+  if (method === "leetcode/qr_login_start") { calls.push([method, payload?.params || {}]); return Promise.resolve({ ok: true, scanId: "scan-1", link: "https://leetcode-cn.com/app?scan_id=scan-1&action=login", svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"/>' }); }
+  if (method === "leetcode/qr_login_poll") { calls.push([method, payload?.params || {}]); qrPolls += 1; return Promise.resolve({ ok: true, status: "SUCCEED", username: "scan-user", nickname: "扫码用户" }); }
+  return originalRequest(channel, payload);
+};
+document.querySelector("#login").classList.remove("hidden");
+click("#qrLoginBtn");
+await settle(600);
+check("QR login shows the official SVG and calls qr_login_start", called("leetcode/qr_login_start") && /<svg/.test(document.querySelector("#qrImage").innerHTML), document.querySelector("#qrImage").innerHTML);
+check("QR login polls scanId and enters the app on success", qrPolls > 0 && calls.some(([m, p]) => m === "leetcode/qr_login_poll" && p.scanId === "scan-1") && document.querySelector("#login").classList.contains("hidden"), `polls=${qrPolls}`);
+check("browser and cookie login methods are still present", !!document.querySelector("#oneClickLoginBtn") && !!document.querySelector("#manualCookieBtn"));
+window.dbxPlugin.request = originalRequest;
+
 const failed = results.filter((item) => !item.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
 window.close();

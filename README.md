@@ -6,6 +6,7 @@
 
 ## 功能
 
+- **扫码登录（力扣官方二维码，推荐）**：直接调用力扣官方 `createSignInQRCode` / `authSignInByScanWithPhone` 接口生成二维码，用**力扣 App「首页」右上角扫一扫**登录，插件轮询扫码状态并自动写入登录态，无需打开浏览器或粘贴 Cookie。
 - **免粘贴登录**：插件启动一个受控的 Chrome/Edge 窗口打开力扣官方登录页，你用账号密码 / 手机验证码登录（极验滑块在真实浏览器里可正常通过），插件通过 Chrome DevTools 协议读回已解密的会话 Cookie，自动完成登录——无需手动复制粘贴。
 - **题库浏览**：题号 / 标题（中文）/ 标签 / **通过率** / **难度（中文）** / 我的状态；**官方分类页签**（全部题目 / 算法 / 数据库 / Shell / 多线程 / JavaScript / pandas）、**79 个标签芯片带实时题数**（数组 2430、字符串 966…计数直接取力扣接口，可多选、可展开收起）、难度与**作答状态**（已解答 / 未尝试 / 尝试过）筛选、**服务端关键词搜索**，以及**分页**（每页 15/30/50/100，翻页 / 跳转）。
 - **排序**：默认 / 题号 / 难度 / 通过率 / 出题频率 / 竞赛分，配 ↑↓ 方向切换。选择排序后会一次性拉取当前筛选的**完整结果集**（按筛选组合缓存，上限 1500 题）再本地排序，避免"只排当前页"的假排序；状态行会标注是否被截断。
@@ -42,11 +43,19 @@ DBX 插件只有 `host.workbench` / `host.binary` / `host.network` 三种能力�
 
 > 登录拆成 `start` + 轮询 `poll` 两个快速请求，是为了规避 DBX 主机对单个后端请求的 **30s 超时**（`PLUGIN_REQUEST_TIMEOUT`）——人工登录远超 30s。
 
+**扫码登录**（同样拆成 `start` + `poll`，扫码属于人工操作）：
+1. `qr_login_start`：`prime_csrf` 后调用力扣 `createSignInQRCode` GraphQL mutation，取回 `scanId` 与 `data.link`（`https://leetcode-cn.com/app?scan_id=...&action=login`），用 `qrcode` 在后端离线渲染 SVG 二维码返回 UI（工作台 CSP 仅允许 `img-src data: blob:`，所以由后端生成 SVG）。
+2. 用户打开力扣 App，点「首页」右上方扫一扫，扫描该二维码。
+3. `qr_login_poll`：调用 `authSignInByScanWithPhone(scanId)`，状态为 `WAITING` 时继续轮询；`SUCCEED` 时该 GraphQL 响应的 `Set-Cookie` 已由 `request()` 写入会话，校验当前用户名后完成登录；`EXPIRED` / `INVALID` / `FAILED` 提示刷新二维码。
+4. 原有的浏览器登录、手动粘贴 Cookie、读浏览器 Cookie 等方式全部保留。
+
 ## sidecar 方法（`backend.invoke` 的 method）
 
 | method | 参数 | 说明 |
 |---|---|---|
 | `leetcode/status` | — | 是否已登录 + 用户名 + 昵称 |
+| `leetcode/qr_login_start` | — | 生成力扣官方扫码登录二维码（返回 `scanId` / `svg` / `link`） |
+| `leetcode/qr_login_poll` | `{ scanId }` | 轮询扫码状态（WAITING / SUCCEED / EXPIRED） |
 | `leetcode/browser_login_start` | — | 启动受控浏览器打开官方登录页（立即返回） |
 | `leetcode/browser_login_poll` | — | 轮询登录结果（pending / 成功 / timeout / error） |
 | `leetcode/browser_login_cancel` | — | 取消并收尾受控浏览器 |
@@ -110,7 +119,7 @@ node dev/ui.test.mjs      # DOM 级交互回归：导航折叠、页签、标签
 
 `t8y2/dbx-store` 是官方**目录仓库**（只放审核后的目录元数据、发布者身份、公钥、生成的 catalog），不放源码、不放 `.dbxp`。提交用**单个 PR**：
 
-1. 源码在本独立仓库，发布一个 **GitHub Release**；仓库的 Release 工作流复用 `t8y2/dbx/.github/workflows/plugin-release-reusable.yml` 为各平台构建**未签名** `.dbxp` 并生成 `release-candidates.json`（含各 target 的 URL / SHA-256 / size）。
+1. 源码在本独立仓库，发布一个 **GitHub Release**；仓库的 Release 工作流复用 `t8y2/dbx/.github/workflows/plugin-release-reusable.yml` 为全部 6 个目标平台（`windows-x64`、`windows-arm64`、`linux-x64`、`linux-arm64`、`darwin-x64`、`darwin-arm64`）构建**未签名** `.dbxp` 并生成 `release-candidates.json`（含各 target 的 URL / SHA-256 / size）。
 2. Fork `t8y2/dbx-store`，向 `main` 开 PR，包含：
    - 首次：`publishers/<publisher-id>.json`；
    - 每次：`candidates/<plugin-id>.json`（`sha256`/`size` 精确锁定未签名字节，URL 指向你自己的 GitHub Release，HTTPS、不可变）。
@@ -129,7 +138,7 @@ node dev/ui.test.mjs      # DOM 级交互回归：导航折叠、页签、标签
 - **企业题库与题单/书本的深层页面跳系统浏览器**：这些页面没有稳定的公开列表接口，插件内复刻不可靠。
 - **格式化只覆盖 JavaScript / TypeScript**：prettier 没有 Go / Python / Java / C++ / Rust 等语言的解析器，这些语言点「格式化」只做行尾空白与换行规范化——刻意不按括号深度重排，因为 Python 这类缩进敏感语言一旦重排就会改坏代码。要 Go 的官方格式需另接本机 `gofmt`。prettier 的 standalone 与 babel / typescript 解析器由 `dev/inline-prettier.mjs` 内联进 `ui/index.html`（官方打包流程不装项目依赖，且沙箱不放行同源脚本外链，所以只能内联提交），代价是包体积 +约 390 KB。
 - **没有「击败 xx%」**：官网那个百分比来自单独的分布接口，判题响应里没有对应字段，不做估算。
-- 登录必须在插件另开的**受控浏览器窗口**里完成一次（该窗口用独立临时配置，不带平时浏览器的登录态）；这是 DBX 无内嵌浏览器 + 力扣极验风控下的可行折中。
+- 若不用扫码登录，则需在插件另开的**受控浏览器窗口**里完成一次登录（该窗口用独立临时配置，不带平时浏览器的登录态）；扫码登录走力扣官方 App 授权，不需要打开该窗口。
 - 插件窗口的「全屏」指铺满插件所在工作台区域，非操作系统全屏（沙箱内无法请求 OS 全屏）。
 - 账号密码 / 短信的纯 HTTP 登录、以及读取运行中 Chrome 的 Cookie 文件，在多数现代环境下会被极验 / 文件锁 / App-Bound 加密阻断，仅作兜底。
 - 自动化访问 leetcode.cn 受其服务条款约束，可能触发风控；请仅用于个人刷题。
